@@ -1207,10 +1207,11 @@ Return strict JSON:
     }
 
 
-def _pdf_safe(text: str) -> str:
-    """Normalizes Unicode punctuation/emojis so built-in Helvetica PDF fonts never raise encoding errors."""
-    if not text:
+def _pdf_safe(text: str, max_token_len: int = 55) -> str:
+    """Normalizes Unicode punctuation and breaks long unbroken tokens so fpdf2 never runs out of horizontal width."""
+    if text is None:
         return ""
+    s = str(text)
     replacements = {
         "\u2014": "--",
         "\u2013": "-",
@@ -1225,33 +1226,53 @@ def _pdf_safe(text: str) -> str:
         "\u20b9": "INR ",
     }
     for k, v in replacements.items():
-        text = text.replace(k, v)
-    return text.encode("latin-1", "ignore").decode("latin-1").strip()
+        s = s.replace(k, v)
+    s = s.encode("latin-1", "ignore").decode("latin-1")
+    s = re.sub(r"\s+", " ", s).strip()
+
+    if max_token_len > 0:
+        parts = []
+        for tok in s.split(" "):
+            if len(tok) > max_token_len:
+                chunks = [tok[i : i + max_token_len] for i in range(0, len(tok), max_token_len)]
+                parts.append(" ".join(chunks))
+            else:
+                parts.append(tok)
+        s = " ".join(parts)
+    return s
 
 
 def build_report_pdf_bytes(report: dict, crawl: dict, market: str) -> bytes:
-    entity = report["entity"]
-    ai = report["ai"]
+    entity = report.get("entity", {})
+    ai = report.get("ai", {})
     sent = ai.get("sentiment", {})
-    channels = report["channels"]
+    channels = report.get("channels", [])
     exec_sum = ai.get("executive_summary", {})
     triage = ai.get("thread_triage", {})
 
     pdf = FPDF(orientation="P", unit="mm", format="A4")
-    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.set_margins(left=12, top=12, right=12)
+    pdf.set_auto_page_break(auto=True, margin=14)
     pdf.add_page()
+
+    def mc(h: float, txt: str, max_tok: int = 55):
+        safe = _pdf_safe(txt, max_token_len=max_tok)
+        if not safe:
+            return
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(w=0, h=h, text=safe)
 
     pdf.set_fill_color(11, 15, 20)
     pdf.rect(0, 0, 210, 44, style="F")
     pdf.set_xy(14, 10)
     pdf.set_font("Helvetica", "B", 20)
     pdf.set_text_color(34, 211, 238)
-    pdf.cell(0, 9, _pdf_safe(entity.get("brand_name", "Brand")), ln=True)
+    pdf.cell(0, 9, _pdf_safe(entity.get("brand_name", "Brand"), 40), new_x="LMARGIN", new_y="NEXT")
 
     pdf.set_x(14)
     pdf.set_font("Helvetica", "B", 13)
     pdf.set_text_color(248, 250, 252)
-    pdf.cell(0, 7, "Brand Intelligence & AEO Audit Report", ln=True)
+    pdf.cell(0, 7, "Brand Intelligence & AEO Audit Report", new_x="LMARGIN", new_y="NEXT")
 
     pdf.set_x(14)
     pdf.set_font("Helvetica", "", 9)
@@ -1260,135 +1281,141 @@ def build_report_pdf_bytes(report: dict, crawl: dict, market: str) -> bytes:
         f"Domain: {crawl.get('domain', '')}  |  Market: {market}  |  "
         f"Date: {datetime.date.today().strftime('%B %d, %Y')}"
     )
-    pdf.cell(0, 6, _pdf_safe(meta_line), ln=True)
+    pdf.cell(0, 6, _pdf_safe(meta_line, 80), new_x="LMARGIN", new_y="NEXT")
 
-    pdf.ln(10)
+    pdf.set_xy(pdf.l_margin, 50)
 
     pdf.set_text_color(15, 23, 42)
-    pdf.set_font("Helvetica", "B", 11)
+    pdf.set_font("Helvetica", "B", 10)
     kpi_text = (
-        f"Brand Health Score: {report['brand_health_score']}/100   |   "
-        f"Total Mentions: {report['total_mentions']}   |   "
-        f"Active Platforms: {report['active_platforms']}/9   |   "
-        f"Negative Share: {sent.get('negative_pct', 0)}%"
+        f"Health: {report.get('brand_health_score', 0)}/100  |  "
+        f"Mentions: {report.get('total_mentions', 0)}  |  "
+        f"Active: {report.get('active_platforms', 0)}/9  |  "
+        f"Negative: {sent.get('negative_pct', 0)}%"
     )
     pdf.set_fill_color(241, 245, 249)
-    pdf.cell(0, 10, _pdf_safe(kpi_text), border=1, ln=True, align="C", fill=True)
-    pdf.ln(5)
+    pdf.cell(0, 10, _pdf_safe(kpi_text, 90), border=1, align="C", fill=True, new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(4)
 
     def section_header(num: str, title: str):
         pdf.ln(3)
+        pdf.set_x(pdf.l_margin)
         pdf.set_font("Helvetica", "B", 8)
         pdf.set_text_color(8, 145, 178)
-        pdf.cell(0, 4, _pdf_safe(f"// {num}"), ln=True)
-        pdf.set_font("Helvetica", "B", 13)
+        pdf.cell(0, 4, _pdf_safe(f"// {num}", 60), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_x(pdf.l_margin)
+        pdf.set_font("Helvetica", "B", 12.5)
         pdf.set_text_color(15, 23, 42)
-        pdf.cell(0, 7, _pdf_safe(title), ln=True)
+        mc(6.5, title, max_tok=60)
         pdf.set_draw_color(203, 213, 225)
-        pdf.line(10, pdf.get_y(), 200, pdf.get_y())
-        pdf.ln(3)
+        y_line = pdf.get_y()
+        pdf.line(pdf.l_margin, y_line, 210 - pdf.r_margin, y_line)
+        pdf.ln(2.5)
 
     section_header("01 EXECUTIVE SUMMARY", exec_sum.get("headline", "Executive Summary"))
     pdf.set_font("Helvetica", "", 10)
     pdf.set_text_color(51, 65, 85)
     for para in exec_sum.get("paragraphs", []):
-        pdf.multi_cell(0, 5.5, _pdf_safe(para))
-        pdf.ln(2)
+        mc(5.5, para)
+        pdf.ln(1.5)
 
-    section_header("02 BRAND HEALTH SCORE", f"Overall Score: {report['brand_health_score']}/100")
-    pdf.set_font("Helvetica", "", 10)
-    for label, obj in report["subscores"].items():
-        line = f"- {label}: {obj['score']}/100 ({obj['weight']} weight) -- {obj['basis']}"
-        pdf.multi_cell(0, 5.5, _pdf_safe(line))
+    section_header("02 BRAND HEALTH SCORE", f"Overall Score: {report.get('brand_health_score', 0)}/100")
+    pdf.set_font("Helvetica", "", 9.5)
+    for label, obj in report.get("subscores", {}).items():
+        line = f"- {label}: {obj.get('score', 0)}/100 ({obj.get('weight', '')}) -- {obj.get('basis', '')}"
+        mc(5.2, line)
     if ai.get("score_commentary"):
         pdf.ln(1)
-        pdf.set_font("Helvetica", "I", 9.5)
-        pdf.multi_cell(0, 5, _pdf_safe(ai["score_commentary"]))
+        pdf.set_font("Helvetica", "I", 9.2)
+        mc(5.0, ai["score_commentary"])
 
     section_header("03 CHANNEL OVERVIEW", "Where Your Brand Lives Online")
-    pdf.set_font("Helvetica", "B", 9.5)
-    pdf.set_fill_color(226, 232, 240)
-    pdf.cell(32, 7, "Platform", border=1, fill=True)
-    pdf.cell(22, 7, "Mentions", border=1, align="C", fill=True)
-    pdf.cell(48, 7, "Conversation Type", border=1, fill=True)
-    pdf.cell(88, 7, "Note", border=1, ln=True, fill=True)
+    usable_w = 210 - pdf.l_margin - pdf.r_margin
+    w_plat, w_cnt, w_type = 30, 20, 46
+    w_note = usable_w - (w_plat + w_cnt + w_type)
 
-    pdf.set_font("Helvetica", "", 9)
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_fill_color(226, 232, 240)
+    pdf.set_x(pdf.l_margin)
+    pdf.cell(w_plat, 7, "Platform", border=1, fill=True)
+    pdf.cell(w_cnt, 7, "Mentions", border=1, align="C", fill=True)
+    pdf.cell(w_type, 7, "Type", border=1, fill=True)
+    pdf.cell(w_note, 7, "Note", border=1, fill=True, new_x="LMARGIN", new_y="NEXT")
+
+    pdf.set_font("Helvetica", "", 8.8)
     for ch in channels:
-        pdf.cell(32, 6.5, _pdf_safe(ch["platform"]), border=1)
-        pdf.cell(22, 6.5, str(ch["mentions"]), border=1, align="C")
-        pdf.cell(48, 6.5, _pdf_safe(ch["conversation_type"])[:26], border=1)
-        pdf.cell(88, 6.5, _pdf_safe(ch["note"])[:50], border=1, ln=True)
+        pdf.set_x(pdf.l_margin)
+        pdf.cell(w_plat, 6.5, _pdf_safe(ch.get("platform", ""), 20)[:18], border=1)
+        pdf.cell(w_cnt, 6.5, str(ch.get("mentions", 0)), border=1, align="C")
+        pdf.cell(w_type, 6.5, _pdf_safe(ch.get("conversation_type", ""), 30)[:28], border=1)
+        pdf.cell(w_note, 6.5, _pdf_safe(ch.get("note", ""), 55)[:54], border=1, fill=False, new_x="LMARGIN", new_y="NEXT")
 
     section_header("04 SENTIMENT ANALYSIS", sent.get("headline", "Sentiment Breakdown"))
     pdf.set_font("Helvetica", "B", 10)
-    pdf.cell(
-        0,
+    mc(
         6,
-        _pdf_safe(
-            f"Positive: {sent.get('positive_pct', 0)}%   |   "
-            f"Negative: {sent.get('negative_pct', 0)}%   |   "
-            f"Neutral: {sent.get('neutral_pct', 0)}%"
-        ),
-        ln=True,
+        f"Positive: {sent.get('positive_pct', 0)}%  |  "
+        f"Negative: {sent.get('negative_pct', 0)}%  |  "
+        f"Neutral: {sent.get('neutral_pct', 0)}%",
     )
-    pdf.set_font("Helvetica", "", 10)
+    pdf.set_font("Helvetica", "", 9.8)
     if sent.get("narrative"):
-        pdf.multi_cell(0, 5.5, _pdf_safe(sent["narrative"]))
+        mc(5.5, sent["narrative"])
 
     section_header("05 NEWS & MEDIA COVERAGE", "Press & Earned Media")
     for idx, nc in enumerate(ai.get("news_cards", [])[:6], start=1):
         pdf.set_font("Helvetica", "B", 9.5)
-        pdf.multi_cell(0, 5, _pdf_safe(f"{idx}. [{nc.get('tone', 'Neutral')}] {nc.get('headline', '')} ({nc.get('domain', '')})"))
+        mc(5, f"{idx}. [{nc.get('tone', 'Neutral')}] {nc.get('headline', '')} ({nc.get('domain', '')})")
         pdf.set_font("Helvetica", "", 9)
-        pdf.multi_cell(0, 4.8, _pdf_safe(nc.get("summary", "")))
+        mc(4.8, nc.get("summary", ""))
         pdf.ln(1.5)
 
     section_header("06 COMPETITOR LANDSCAPE", "Direct Competitors & Category Pressure")
     pdf.set_font("Helvetica", "", 9.5)
     for dc in entity.get("direct_competitors", []):
-        pdf.multi_cell(0, 5, _pdf_safe(f"- {dc.get('domain')} ({dc.get('type')}): {dc.get('summary')}"))
+        mc(5, f"- {dc.get('domain', '')} ({dc.get('type', '')}): {dc.get('summary', '')}")
     cp = entity.get("category_pressure", {})
     if cp:
         pdf.ln(1.5)
         pdf.set_font("Helvetica", "B", 9.5)
-        pdf.multi_cell(0, 5, _pdf_safe(f"Category Pressure ({cp.get('label', '')}): {cp.get('summary', '')}"))
+        mc(5, f"Category Pressure ({cp.get('label', '')}): {cp.get('summary', '')}")
 
     section_header("07 TOP PAIN POINTS", "Core Buyer Objections")
     for idx, pp in enumerate(ai.get("top_pain_points", [])[:5], start=1):
         pdf.set_font("Helvetica", "B", 9.5)
-        pdf.multi_cell(0, 5, _pdf_safe(f"{idx}. {pp.get('title', '')} ({pp.get('channels', '')})"))
+        mc(5, f"{idx}. {pp.get('title', '')} ({pp.get('channels', '')})")
         pdf.set_font("Helvetica", "", 9)
-        pdf.multi_cell(0, 4.8, _pdf_safe(pp.get("detail", "")))
+        mc(4.8, pp.get("detail", ""))
         pdf.ln(1)
 
     section_header("08 FULL THREAD ANALYSIS", "High-Priority Threads & Suggested Replies")
     for pt in triage.get("priority_threads", []):
         pdf.set_font("Helvetica", "B", 9.5)
-        pdf.multi_cell(0, 5, _pdf_safe(f"[{pt.get('priority', '')}] {pt.get('source', '')}: {pt.get('title', '')}"))
-        pdf.set_font("Helvetica", "", 8.5)
+        mc(5, f"[{pt.get('priority', '')}] {pt.get('source', '')}: {pt.get('title', '')}")
         if pt.get("url"):
+            pdf.set_font("Helvetica", "", 8.2)
             pdf.set_text_color(2, 132, 199)
-            pdf.multi_cell(0, 4.5, _pdf_safe(pt["url"]))
+            mc(4.4, pt["url"], max_tok=48)
             pdf.set_text_color(51, 65, 85)
+        pdf.set_font("Helvetica", "", 8.8)
         if pt.get("recommendation"):
-            pdf.multi_cell(0, 4.8, _pdf_safe(f"Strategy: {pt['recommendation']}"))
+            mc(4.8, f"Strategy: {pt['recommendation']}")
         if pt.get("draft_reply"):
             pdf.set_font("Helvetica", "I", 8.8)
-            pdf.multi_cell(0, 4.8, _pdf_safe(f"Draft Reply: {pt['draft_reply']}"))
+            mc(4.8, f"Draft Reply: {pt['draft_reply']}")
         pdf.ln(2)
 
     section_header("10 RESPONSE PLAYBOOK", "Tactical Community & PR Actions")
     pdf.set_font("Helvetica", "", 9.5)
     for idx, rp in enumerate(ai.get("response_playbook", []), start=1):
-        pdf.multi_cell(0, 5, _pdf_safe(f"{idx}. {rp.get('channel')}: {rp.get('action')}"))
+        mc(5, f"{idx}. {rp.get('channel', '')}: {rp.get('action', '')}")
 
     section_header("11 CONTENT STRATEGY", "AEO Content & Entity Pillars")
     for cs in ai.get("content_strategy", []):
         pdf.set_font("Helvetica", "B", 9.5)
-        pdf.multi_cell(0, 5, _pdf_safe(cs.get("pillar", "")))
+        mc(5, cs.get("pillar", ""))
         pdf.set_font("Helvetica", "", 9)
-        pdf.multi_cell(0, 4.8, _pdf_safe(cs.get("description", "")))
+        mc(4.8, cs.get("description", ""))
         pdf.ln(1.5)
 
     return bytes(pdf.output())
