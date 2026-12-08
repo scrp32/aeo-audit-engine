@@ -1,18 +1,22 @@
+import ast
+from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
 import datetime
 import html
 import json
 import re
+import threading
 import time
+from urllib.parse import quote_plus, urlparse, urlunparse
 import xml.etree.ElementTree as ET
-from urllib.parse import quote_plus, urlparse
 
+from bs4 import BeautifulSoup
+from ddgs import DDGS
+from fpdf import FPDF
+from google import genai
+from google.genai import types
 import pandas as pd
 import requests
 import streamlit as st
-from bs4 import BeautifulSoup
-from ddgs import DDGS
-from google import genai
-from google.genai import types
 
 st.set_page_config(
     page_title="Brand Intelligence & AEO Report",
@@ -228,15 +232,15 @@ MODEL_CANDIDATES = [
 ]
 
 CHANNELS = [
-    ("Reddit", "site:reddit.com", "#f97316", 45),
-    ("Quora", "site:quora.com", "#eab308", 45),
+    ("Reddit", "site:reddit.com", "#f97316", 60),
+    ("Quora", "site:quora.com", "#eab308", 60),
     ("G2", "site:g2.com", "#ef4444", 15),
     ("Web", "", "#38bdf8", 100),
     ("News", "", "#10b981", 50),
-    ("X", "site:x.com OR site:twitter.com", "#64748b", 20),
-    ("YouTube", "site:youtube.com", "#f43f5e", 20),
-    ("Facebook", "site:facebook.com", "#3b82f6", 20),
-    ("Instagram", "site:instagram.com", "#a855f7", 20),
+    ("X", "site:x.com OR site:twitter.com", "#64748b", 25),
+    ("YouTube", "site:youtube.com", "#f43f5e", 25),
+    ("Facebook", "site:facebook.com", "#3b82f6", 25),
+    ("Instagram", "site:instagram.com", "#a855f7", 25),
 ]
 
 KNOWN_AUTHORITY_1000 = {
@@ -288,6 +292,16 @@ BOT_BLOCK_MARKERS = [
 ]
 
 
+def canonicalize_url(url: str) -> str:
+    """Strips tracking query params/fragments so duplicate SERP URLs for the same thread deduplicate cleanly."""
+    try:
+        p = urlparse(url.strip())
+        clean_path = p.path.rstrip("/")
+        return urlunparse((p.scheme.lower(), p.netloc.lower(), clean_path, "", "", ""))
+    except Exception:
+        return url.strip().lower()
+
+
 def extract_clean_host(url: str) -> str:
     try:
         host = urlparse(url.strip()).netloc.lower()
@@ -311,7 +325,6 @@ def host_matches_allowed(url: str, allowed_domains: list[str]) -> bool:
 
 
 def clean_serp_title(title: str) -> str:
-    """Cleans noisy SERP concatenations like 'Title : r/Sub - RedditSubreddit - Reddit...'."""
     t = re.sub(r"\s+", " ", title).strip()
     t = re.sub(r"\s*-\s*Reddit[A-Za-z0-9 _-]+-\s*Reddit.*$", "", t)
     t = re.sub(r"\s*-\s*Quora$", "", t, flags=re.I)
@@ -332,7 +345,7 @@ def infer_quick_sentiment(text: str) -> str:
     neg_words = [
         "propaganda", "scam", "fake", "overpriced", "ripoff", "rip-off", "depreciat",
         "worthless", "manipulat", "cartel", "monopoly", "greenwash", "skeptic", "mislead",
-        "lab grown is better", "waste of money", "bs", "nonsense", "hypocrisy",
+        "lab grown is better", "waste of money", "bs", "nonsense", "hypocrisy", "complaint",
     ]
     pos_words = [
         "authentic", "heritage", "real value", "timeless", "sustainable", "ethical",
@@ -399,9 +412,38 @@ def humanize_domain_name(domain: str) -> str:
 def safe_json_loads(raw_text: str) -> dict:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
-    return json.loads(cleaned)
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        cleaned = cleaned[start : end + 1]
+
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    no_trailing_commas = re.sub(r",\s*([}\]])", r"\1", cleaned)
+    try:
+        return json.loads(no_trailing_commas)
+    except json.JSONDecodeError:
+        pass
+
+    try:
+        py_ready = re.sub(
+            r"\btrue\b",
+            "True",
+            re.sub(r"\bfalse\b", "False", re.sub(r"\bnull\b", "None", no_trailing_commas)),
+        )
+        parsed = ast.literal_eval(py_ready)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    raise ValueError(f"Model returned invalid JSON. Snippet: {cleaned[:350]}")
 
 
 def render_donut_svg(score: int, subtitle: str = "Brand Health Score", size: int = 190) -> str:
@@ -510,7 +552,7 @@ def resolve_brand_queries_via_llm(
     brand_override: str,
 ) -> dict:
     prompt = f"""
-Identify the brand and search queries for a Brand Intelligence & AEO audit.
+Identify the brand and a multi-angle set of search queries for a high-volume Brand Intelligence & AEO audit.
 URL: {crawl_data['final_url']} | Domain: {crawl_data['domain']} | Market: {market}
 User Brand Override: {brand_override}
 Page Title: {crawl_data['title']} | OG Site: {crawl_data['og_site_name']} | Meta: {crawl_data['meta_description']}
@@ -519,14 +561,19 @@ Crawl Blocked by WAF: {crawl_data['crawl_blocked']}
 Return strict JSON:
 {{
   "brand_name": "Clean official brand name (use User Brand Override if provided; otherwise infer accurately from domain/title, e.g. Natural Diamond Council for naturaldiamondcouncil.com, or H.I.M for himscience.com)",
-  "category": "concise category",
+  "category": "concise 2-3 word category (e.g. natural diamonds, men's grooming, B2B payroll software)",
   "is_b2b_software": true or false,
-  "brand_queries": [
-    "exact brand query 1 (e.g. \\"Natural Diamond Council\\")",
-    "domain or secondary brand query 2 (e.g. \\"Only Natural Diamonds\\")"
+  "brand_aliases": [
+    "official brand name",
+    "consumer-facing sub-brand, campaign name, or acronym if applicable (e.g. Only Natural Diamonds)"
   ],
-  "category_discussion_query": "core consumer/buyer debate query for Reddit/Quora (e.g. natural diamonds vs lab grown)",
-  "relevance_keywords": ["3-5 lowercase keywords that confirm an article/thread is actually about this brand or its exact industry"]
+  "forum_debate_queries": [
+    "short query 1 (2-4 words, e.g. natural diamonds vs lab grown)",
+    "short query 2 (2-4 words, e.g. are natural diamonds worth it)",
+    "short query 3 (2-4 words, e.g. natural diamond resale value)",
+    "short query 4 (2-4 words, e.g. natural diamond council)"
+  ],
+  "relevance_keywords": ["4-6 lowercase keywords that confirm an article/thread is actually about this brand or its exact industry"]
 }}
 """
     try:
@@ -544,22 +591,32 @@ Return strict JSON:
         b = brand_override.strip() or crawl_data["fallback_brand"]
         return {
             "brand_name": b,
-            "category": "Consumer / Commercial Brand",
+            "category": b,
             "is_b2b_software": False,
-            "brand_queries": [f'"{b}"', f'"{crawl_data["domain"]}"'],
-            "category_discussion_query": b,
+            "brand_aliases": [b, crawl_data["domain"]],
+            "forum_debate_queries": [b, f"{b} review", f"{b} worth it"],
             "relevance_keywords": [w.lower() for w in b.split() if len(w) >= 3] + [crawl_data["domain"].split(".")[0]],
         }
 
 
 # --- SEARCH ENGINE PROVIDERS ---
-def search_via_serper(query: str, serper_key: str, gl: str = "in", num: int = 30, search_type: str = "search") -> list[dict]:
+def search_via_serper(
+    query: str,
+    serper_key: str,
+    gl: str = "in",
+    num: int = 30,
+    page: int = 1,
+    search_type: str = "search",
+) -> list[dict]:
     endpoint = "[https://google.serper.dev/news](https://google.serper.dev/news)" if search_type == "news" else "[https://google.serper.dev/search](https://google.serper.dev/search)"
+    payload = {"q": query, "gl": gl, "num": min(num, 100)}
+    if page > 1:
+        payload["page"] = page
     resp = requests.post(
         endpoint,
         headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
-        json={"q": query, "gl": gl, "num": min(num, 100)},
-        timeout=12,
+        json=payload,
+        timeout=10,
     )
     resp.raise_for_status()
     data = resp.json()
@@ -585,7 +642,7 @@ def search_via_tavily(query: str, tavily_key: str, max_results: int = 20, includ
     }
     if include_domains:
         payload["include_domains"] = include_domains
-    resp = requests.post("[https://api.tavily.com/search](https://api.tavily.com/search)", json=payload, timeout=15)
+    resp = requests.post("[https://api.tavily.com/search](https://api.tavily.com/search)", json=payload, timeout=12)
     resp.raise_for_status()
     return [
         {
@@ -602,7 +659,7 @@ def search_via_tavily(query: str, tavily_key: str, max_results: int = 20, includ
 def search_google_news_rss(query: str, gl: str = "IN", max_res: int = 30) -> list[dict]:
     url = f"[https://news.google.com/rss/search?q=](https://news.google.com/rss/search?q=){quote_plus(query)}&hl=en-{gl}&gl={gl}&ceid={gl}:en"
     try:
-        r = requests.get(url, headers=HEADERS, timeout=10)
+        r = requests.get(url, headers=HEADERS, timeout=8)
         if r.status_code != 200:
             return []
         root = ET.fromstring(r.text)
@@ -617,6 +674,58 @@ def search_google_news_rss(query: str, gl: str = "IN", max_res: int = 30) -> lis
         return out
     except Exception:
         return []
+
+
+def build_channel_query_bank(
+    channel_name: str,
+    aliases: list[str],
+    cat: str,
+    debate_queries: list[str],
+    domain_stem: str,
+    site_filter: str,
+) -> list[tuple[str, bool, str]]:
+    """Returns ordered (query, strict_relevance, match_source) tuples tailored per channel."""
+    primary = aliases[0]
+    variants: list[tuple[str, bool, str]] = []
+
+    for al in aliases[:3]:
+        variants.append((f'"{al}" {site_filter}'.strip(), False, "Direct Brand"))
+        variants.append((f"{al} {site_filter}".strip(), True, "Brand Broad"))
+
+    if len(domain_stem) >= 6:
+        variants.append((f"{domain_stem} {site_filter}".strip(), True, "Domain Mention"))
+
+    if channel_name in ("Reddit", "Quora", "Web"):
+        intent_modifiers = [
+            f'"{primary}" review',
+            f'"{primary}" reviews',
+            f'"{primary}" vs',
+            f'"{primary}" alternative',
+            f"is {primary} worth it",
+            f"{primary} experience",
+            f"{primary} complaints",
+            f"{primary} legit",
+            f"{primary} ads",
+            f"{primary} {cat}",
+        ]
+        for q in intent_modifiers:
+            variants.append((f"{q} {site_filter}".strip(), True, "Brand Intent"))
+
+        for dq in debate_queries[:4]:
+            variants.append((f"{dq} {site_filter}".strip(), True, "Category Debate"))
+
+        if cat and cat.lower() != primary.lower():
+            variants.append((f"{cat} recommendations {site_filter}".strip(), True, "Category Recs"))
+            variants.append((f"best {cat} {site_filter}".strip(), True, "Category Best"))
+
+    seen_q = set()
+    deduped = []
+    for q, strict, src in variants:
+        q_norm = q.lower()
+        if q_norm not in seen_q:
+            seen_q.add(q_norm)
+            deduped.append((q, strict, src))
+    return deduped
 
 
 def collect_live_mentions_novastacks_scale(
@@ -636,22 +745,39 @@ def collect_live_mentions_novastacks_scale(
     }
     ddg_region, gl_low, gl_up = region_map.get(market, ("wt-wt", "us", "US"))
     evidence = {ch[0]: [] for ch in CHANNELS}
-    telemetry = {ch[0]: {"raw": 0, "kept": 0} for ch in CHANNELS}
+    telemetry = {ch[0]: {"raw": 0, "kept": 0, "queries_run": 0} for ch in CHANNELS}
     seen_urls = set()
+    state_lock = threading.Lock()
+
+    has_paid_search = bool(serper_key or tavily_key)
     diag = {
-        "engine": "Serper (Google SERP)" if serper_key else "Tavily Search" if tavily_key else "Free DDGS + Google RSS",
+        "engine": (
+            "Serper (Parallel Multi-Variant SERP)"
+            if serper_key
+            else "Tavily (Parallel Search)"
+            if tavily_key
+            else "Free DDGS + Google RSS (Parallel)"
+        ),
         "errors": [],
         "telemetry": telemetry,
     }
 
     brand_name = brand_meta.get("brand_name", domain)
-    brand_queries = brand_meta.get("brand_queries") or [f'"{brand_name}"']
-    cat_query = brand_meta.get("category_discussion_query") or brand_queries[0]
+    aliases = [a.replace('"', "").strip() for a in brand_meta.get("brand_aliases", []) if a.strip()]
+    if brand_name not in aliases:
+        aliases.insert(0, brand_name)
+    debate_queries = [
+        re.sub(r'["()]', "", q).strip()
+        for q in brand_meta.get("forum_debate_queries", [])
+        if q.strip()
+    ]
+    if not debate_queries:
+        debate_queries = [brand_name]
+
     rel_keywords = [k.lower() for k in brand_meta.get("relevance_keywords", []) if len(k) >= 3]
     domain_stem = domain.split(".")[0].lower()
-
     clean_brand = brand_name.replace('"', "").strip()
-    clean_cat = re.sub(r'["()]', "", cat_query).split(" OR ")[0].strip()
+    clean_cat = re.sub(r'["()]', "", brand_meta.get("category", debate_queries[0])).strip()
 
     domain_matchers = {
         "Reddit": ["reddit.com"],
@@ -667,7 +793,7 @@ def collect_live_mentions_novastacks_scale(
         hay = f"{title} {snippet} {url}".lower()
         if domain.lower() in hay or (len(domain_stem) >= 6 and domain_stem in hay):
             return True
-        if len(clean_brand) >= 5 and clean_brand.lower() in hay:
+        if any(len(al) >= 5 and al.lower() in hay for al in aliases):
             return True
         if exact_brand_only:
             return False
@@ -687,122 +813,162 @@ def collect_live_mentions_novastacks_scale(
         exact_brand_only: bool = False,
         match_source: str = "Brand Mention",
     ):
-        telemetry[channel_name]["raw"] += len(raw_list)
-        target_bucket = evidence[channel_name]
-        for it in raw_list:
-            if len(target_bucket) >= cap:
-                break
-            u = it.get("href") or it.get("url") or ""
-            if not u or u in seen_urls:
-                continue
-            if required_domains and not host_matches_allowed(u, required_domains):
-                continue
-            title_txt = clean_serp_title(it.get("title", ""))
-            snip_txt = (it.get("body") or it.get("snippet") or "").strip()[:260]
-            if not is_relevant(title_txt, snip_txt, u, strict=strict_relevance, exact_brand_only=exact_brand_only):
-                continue
-            dom, da = estimate_domain_authority_1000(u)
-            if exclude_own_domain and (dom == domain.lower() or dom.endswith("." + domain.lower())):
-                continue
-            seen_urls.add(u)
-            tag_label = extract_subreddit_or_tag(u, fallback=match_source)
-            sent_label = infer_quick_sentiment(f"{title_txt} {snip_txt}")
-            target_bucket.append(
-                {
-                    "title": title_txt,
-                    "snippet": snip_txt,
-                    "url": u,
-                    "domain": dom,
-                    "authority_1000": da,
-                    "tag": tag_label,
-                    "sentiment": sent_label,
-                    "date": it.get("date", ""),
-                }
-            )
-        telemetry[channel_name]["kept"] = len(target_bucket)
+        with state_lock:
+            telemetry[channel_name]["raw"] += len(raw_list)
+            target_bucket = evidence[channel_name]
+            for it in raw_list:
+                if len(target_bucket) >= cap:
+                    break
+                u = it.get("href") or it.get("url") or ""
+                if not u:
+                    continue
+                canon_u = canonicalize_url(u)
+                if canon_u in seen_urls:
+                    continue
+                if required_domains and not host_matches_allowed(u, required_domains):
+                    continue
+                title_txt = clean_serp_title(it.get("title", ""))
+                snip_txt = (it.get("body") or it.get("snippet") or "").strip()[:260]
+                if not is_relevant(title_txt, snip_txt, u, strict=strict_relevance, exact_brand_only=exact_brand_only):
+                    continue
+                dom, da = estimate_domain_authority_1000(u)
+                if exclude_own_domain and (dom == domain.lower() or dom.endswith("." + domain.lower())):
+                    continue
+                seen_urls.add(canon_u)
+                tag_label = extract_subreddit_or_tag(u, fallback=match_source)
+                sent_label = infer_quick_sentiment(f"{title_txt} {snip_txt}")
+                target_bucket.append(
+                    {
+                        "title": title_txt,
+                        "snippet": snip_txt,
+                        "url": u,
+                        "domain": dom,
+                        "authority_1000": da,
+                        "tag": tag_label,
+                        "sentiment": sent_label,
+                        "date": it.get("date", ""),
+                    }
+                )
+            telemetry[channel_name]["kept"] = len(target_bucket)
 
-    def run_web_query(query: str, max_res: int, include_domains: list[str] | None = None) -> list[dict]:
+    def run_web_query(
+        query: str,
+        max_res: int,
+        include_domains: list[str] | None = None,
+        gl_override: str | None = None,
+        page: int = 1,
+    ) -> list[dict]:
+        gl_use = gl_override or gl_low
         if serper_key:
             try:
-                return search_via_serper(query, serper_key, gl=gl_low, num=max_res, search_type="search")
+                return search_via_serper(query, serper_key, gl=gl_use, num=max_res, page=page, search_type="search")
             except Exception as e:
-                diag["errors"].append(f"Serper: {str(e)[:120]}")
+                with state_lock:
+                    diag["errors"].append(f"Serper: {str(e)[:120]}")
 
-        if tavily_key:
+        if tavily_key and page == 1:
             try:
                 return search_via_tavily(query, tavily_key, max_results=max_res, include_domains=include_domains)
             except Exception as e:
-                diag["errors"].append(f"Tavily: {str(e)[:120]}")
+                with state_lock:
+                    diag["errors"].append(f"Tavily: {str(e)[:120]}")
 
-        try:
-            with DDGS() as ddgs:
-                time.sleep(0.25)
-                res = list(ddgs.text(query, region=ddg_region, max_results=max_res))
-                if res:
-                    return res
-        except Exception as e:
-            msg = f"DDGS web: {str(e)[:90]}"
-            if msg not in diag["errors"]:
-                diag["errors"].append(msg)
+        if page == 1:
+            try:
+                with DDGS(timeout=8) as ddgs:
+                    res = list(ddgs.text(query, region=ddg_region, max_results=max_res))
+                    if res:
+                        return res
+            except Exception as e:
+                msg = f"DDGS web: {str(e)[:90]}"
+                with state_lock:
+                    if msg not in diag["errors"]:
+                        diag["errors"].append(msg)
         return []
 
-    # 1. Social & Forum channels
+    max_variants_forum = 14 if has_paid_search else 3
+    max_variants_other = 4 if has_paid_search else 1
+    max_workers = 8 if has_paid_search else 4
+
+    tasks = []
     for name, site_filter, _, cap in CHANNELS:
-        if name in ("Web", "News"):
+        if name == "News":
             continue
         req_doms = domain_matchers.get(name)
         is_g2 = name == "G2"
+        is_web = name == "Web"
+        limit_q = max_variants_forum if name in ("Reddit", "Quora", "Web") else max_variants_other
 
-        r1 = run_web_query(f'"{clean_brand}" {site_filter}', cap, include_domains=req_doms)
-        ingest(name, r1, cap, required_domains=req_doms, strict_relevance=is_g2, exact_brand_only=is_g2, match_source="Direct Brand")
+        q_bank = build_channel_query_bank(
+            channel_name=name,
+            aliases=aliases,
+            cat=clean_cat,
+            debate_queries=debate_queries,
+            domain_stem=domain_stem,
+            site_filter=site_filter,
+        )[:limit_q]
 
-        if not is_g2 and len(evidence[name]) < cap and len(domain_stem) >= 6:
-            r1b = run_web_query(f"{domain_stem} {site_filter}", cap, include_domains=req_doms)
-            ingest(name, r1b, cap, required_domains=req_doms, strict_relevance=True, match_source="Domain Mention")
+        for idx, (q, strict_flag, src_label) in enumerate(q_bank):
+            batch_size = 40 if is_web else 25
+            tasks.append((name, cap, req_doms, is_g2, is_web, q, batch_size, gl_low, strict_flag, src_label))
+            if name in ("Reddit", "Quora") and gl_low != "us" and idx < 4 and has_paid_search:
+                tasks.append((name, cap, req_doms, is_g2, is_web, q, batch_size, "us", strict_flag, f"Global {src_label}"))
 
-        if name in ("Reddit", "Quora") and len(evidence[name]) < cap and clean_cat.lower() != clean_brand.lower():
-            r2 = run_web_query(f"{clean_cat} {site_filter}", cap, include_domains=req_doms)
-            ingest(name, r2, cap, required_domains=req_doms, strict_relevance=True, match_source="Category Debate")
+    def _exec_task(t):
+        name, cap, req_doms, is_g2, is_web, q, batch_size, gl_use, strict_flag, src_label = t
+        with state_lock:
+            if len(evidence[name]) >= cap:
+                return None
+            telemetry[name]["queries_run"] += 1
+        hits = run_web_query(q, batch_size, include_domains=req_doms, gl_override=gl_use, page=1)
+        if hits:
+            ingest(
+                name,
+                hits,
+                cap,
+                required_domains=req_doms,
+                exclude_own_domain=is_web,
+                strict_relevance=True if is_g2 else strict_flag,
+                exact_brand_only=is_g2,
+                match_source=src_label,
+            )
+        return name
+
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        futures = [pool.submit(_exec_task, t) for t in tasks]
+        try:
+            for fut in as_completed(futures, timeout=22):
+                try:
+                    fut.result(timeout=10)
+                except Exception:
+                    pass
+        except TimeoutError:
+            with state_lock:
+                diag["errors"].append("Harvest timed out at 22s; proceeding with collected results.")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     # 2. News (50 target)
     if serper_key:
         try:
-            ingest(
-                "News",
-                search_via_serper(clean_brand, serper_key, gl=gl_low, num=35, search_type="news"),
-                50,
-                strict_relevance=False,
-                match_source="Brand Press",
-            )
+            for al in aliases[:2]:
+                if len(evidence["News"]) < 50:
+                    telemetry["News"]["queries_run"] += 1
+                    ingest("News", search_via_serper(al, serper_key, gl=gl_low, num=35, search_type="news"), 50, strict_relevance=False, match_source="Brand Press")
             if len(evidence["News"]) < 50 and clean_cat.lower() != clean_brand.lower():
-                ingest(
-                    "News",
-                    search_via_serper(clean_cat, serper_key, gl=gl_low, num=25, search_type="news"),
-                    50,
-                    strict_relevance=True,
-                    match_source="Category Press",
-                )
+                telemetry["News"]["queries_run"] += 1
+                ingest("News", search_via_serper(clean_cat, serper_key, gl=gl_low, num=25, search_type="news"), 50, strict_relevance=True, match_source="Category Press")
         except Exception as e:
             diag["errors"].append(f"Serper News: {str(e)[:120]}")
     else:
-        try:
-            with DDGS() as ddgs:
-                ingest("News", list(ddgs.news(clean_brand, region=ddg_region, max_results=30)), 50, strict_relevance=False)
-                if len(evidence["News"]) < 50 and clean_cat.lower() != clean_brand.lower():
-                    ingest("News", list(ddgs.news(clean_cat, region=ddg_region, max_results=30)), 50, strict_relevance=True)
-        except Exception:
-            pass
-        if len(evidence["News"]) < 25:
-            ingest("News", search_google_news_rss(clean_brand, gl=gl_up, max_res=30), 50, strict_relevance=False)
+        telemetry["News"]["queries_run"] += 1
+        ingest("News", search_google_news_rss(clean_brand, gl=gl_up, max_res=30), 50, strict_relevance=False)
+        if len(evidence["News"]) < 50 and clean_cat.lower() != clean_brand.lower():
+            telemetry["News"]["queries_run"] += 1
+            ingest("News", search_google_news_rss(clean_cat, gl=gl_up, max_res=25), 50, strict_relevance=True)
 
-    # 3. General Web (100 target)
-    w1 = run_web_query(f'"{clean_brand}"', 60)
-    ingest("Web", w1, 100, exclude_own_domain=True, strict_relevance=False, match_source="Web Mention")
-    if len(evidence["Web"]) < 100 and clean_cat.lower() != clean_brand.lower():
-        w2 = run_web_query(clean_cat, 60)
-        ingest("Web", w2, 100, exclude_own_domain=True, strict_relevance=True, match_source="Category Web")
-
-    if len(evidence["Web"]) == 0 and not serper_key and not tavily_key:
+    if len(evidence["Web"]) == 0 and not has_paid_search:
         rss_web = search_google_news_rss(f"{clean_brand} OR {clean_cat}", gl=gl_up, max_res=30)
         ingest("Web", rss_web, 40, exclude_own_domain=True, strict_relevance=True)
 
@@ -848,7 +1014,7 @@ def run_brand_intelligence_pipeline(
                 "domain": it["domain"],
                 "da": it["authority_1000"],
             }
-            for it in items[:8]
+            for it in items[:10]
         ]
         for ch, items in evidence.items()
         if items
@@ -865,6 +1031,7 @@ Live Harvested Evidence Sample:
 {json.dumps(digest_for_llm)}
 
 IMPORTANT RULES:
+- Output strictly valid RFC 8259 JSON with double-quoted keys and properly escaped internal quotes (avoid unescaped double quotes inside string values; use single quotes inside strings if needed).
 - Every headline and URL in "news_cards", "top_authority_sentiments", and "thread_triage" MUST come strictly from the Live Harvested Evidence Sample above.
 - Provide 4 to 6 high-priority threads in "thread_triage.priority_threads" with exact URLs, the buyer objection/risk context, and a ready-to-post non-defensive reply draft.
 - If User Competitor Overrides is empty, identify 2-3 real direct competitors in {market} for {brand}'s industry.
@@ -966,7 +1133,11 @@ Return strict JSON:
         client=client,
         primary_model=model_name,
         contents=synthesis_prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2),
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.2,
+            max_output_tokens=8192,
+        ),
     )
     ai_out = safe_json_loads(synth_resp.text)
     entity = ai_out.get("entity", {"brand_name": brand, "category": "", "is_b2b_software": False})
@@ -1034,6 +1205,193 @@ Return strict JSON:
         "ai": ai_out,
         "evidence": evidence,
     }
+
+
+def _pdf_safe(text: str) -> str:
+    """Normalizes Unicode punctuation/emojis so built-in Helvetica PDF fonts never raise encoding errors."""
+    if not text:
+        return ""
+    replacements = {
+        "\u2014": "--",
+        "\u2013": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2026": "...",
+        "\u2022": "*",
+        "\u2192": "->",
+        "\u2197": "",
+        "\u20b9": "INR ",
+    }
+    for k, v in replacements.items():
+        text = text.replace(k, v)
+    return text.encode("latin-1", "ignore").decode("latin-1").strip()
+
+
+def build_report_pdf_bytes(report: dict, crawl: dict, market: str) -> bytes:
+    entity = report["entity"]
+    ai = report["ai"]
+    sent = ai.get("sentiment", {})
+    channels = report["channels"]
+    exec_sum = ai.get("executive_summary", {})
+    triage = ai.get("thread_triage", {})
+
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+
+    pdf.set_fill_color(11, 15, 20)
+    pdf.rect(0, 0, 210, 44, style="F")
+    pdf.set_xy(14, 10)
+    pdf.set_font("Helvetica", "B", 20)
+    pdf.set_text_color(34, 211, 238)
+    pdf.cell(0, 9, _pdf_safe(entity.get("brand_name", "Brand")), ln=True)
+
+    pdf.set_x(14)
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.set_text_color(248, 250, 252)
+    pdf.cell(0, 7, "Brand Intelligence & AEO Audit Report", ln=True)
+
+    pdf.set_x(14)
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(148, 163, 184)
+    meta_line = (
+        f"Domain: {crawl.get('domain', '')}  |  Market: {market}  |  "
+        f"Date: {datetime.date.today().strftime('%B %d, %Y')}"
+    )
+    pdf.cell(0, 6, _pdf_safe(meta_line), ln=True)
+
+    pdf.ln(10)
+
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font("Helvetica", "B", 11)
+    kpi_text = (
+        f"Brand Health Score: {report['brand_health_score']}/100   |   "
+        f"Total Mentions: {report['total_mentions']}   |   "
+        f"Active Platforms: {report['active_platforms']}/9   |   "
+        f"Negative Share: {sent.get('negative_pct', 0)}%"
+    )
+    pdf.set_fill_color(241, 245, 249)
+    pdf.cell(0, 10, _pdf_safe(kpi_text), border=1, ln=True, align="C", fill=True)
+    pdf.ln(5)
+
+    def section_header(num: str, title: str):
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "B", 8)
+        pdf.set_text_color(8, 145, 178)
+        pdf.cell(0, 4, _pdf_safe(f"// {num}"), ln=True)
+        pdf.set_font("Helvetica", "B", 13)
+        pdf.set_text_color(15, 23, 42)
+        pdf.cell(0, 7, _pdf_safe(title), ln=True)
+        pdf.set_draw_color(203, 213, 225)
+        pdf.line(10, pdf.get_y(), 200, pdf.get_y())
+        pdf.ln(3)
+
+    section_header("01 EXECUTIVE SUMMARY", exec_sum.get("headline", "Executive Summary"))
+    pdf.set_font("Helvetica", "", 10)
+    pdf.set_text_color(51, 65, 85)
+    for para in exec_sum.get("paragraphs", []):
+        pdf.multi_cell(0, 5.5, _pdf_safe(para))
+        pdf.ln(2)
+
+    section_header("02 BRAND HEALTH SCORE", f"Overall Score: {report['brand_health_score']}/100")
+    pdf.set_font("Helvetica", "", 10)
+    for label, obj in report["subscores"].items():
+        line = f"- {label}: {obj['score']}/100 ({obj['weight']} weight) -- {obj['basis']}"
+        pdf.multi_cell(0, 5.5, _pdf_safe(line))
+    if ai.get("score_commentary"):
+        pdf.ln(1)
+        pdf.set_font("Helvetica", "I", 9.5)
+        pdf.multi_cell(0, 5, _pdf_safe(ai["score_commentary"]))
+
+    section_header("03 CHANNEL OVERVIEW", "Where Your Brand Lives Online")
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_fill_color(226, 232, 240)
+    pdf.cell(32, 7, "Platform", border=1, fill=True)
+    pdf.cell(22, 7, "Mentions", border=1, align="C", fill=True)
+    pdf.cell(48, 7, "Conversation Type", border=1, fill=True)
+    pdf.cell(88, 7, "Note", border=1, ln=True, fill=True)
+
+    pdf.set_font("Helvetica", "", 9)
+    for ch in channels:
+        pdf.cell(32, 6.5, _pdf_safe(ch["platform"]), border=1)
+        pdf.cell(22, 6.5, str(ch["mentions"]), border=1, align="C")
+        pdf.cell(48, 6.5, _pdf_safe(ch["conversation_type"])[:26], border=1)
+        pdf.cell(88, 6.5, _pdf_safe(ch["note"])[:50], border=1, ln=True)
+
+    section_header("04 SENTIMENT ANALYSIS", sent.get("headline", "Sentiment Breakdown"))
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(
+        0,
+        6,
+        _pdf_safe(
+            f"Positive: {sent.get('positive_pct', 0)}%   |   "
+            f"Negative: {sent.get('negative_pct', 0)}%   |   "
+            f"Neutral: {sent.get('neutral_pct', 0)}%"
+        ),
+        ln=True,
+    )
+    pdf.set_font("Helvetica", "", 10)
+    if sent.get("narrative"):
+        pdf.multi_cell(0, 5.5, _pdf_safe(sent["narrative"]))
+
+    section_header("05 NEWS & MEDIA COVERAGE", "Press & Earned Media")
+    for idx, nc in enumerate(ai.get("news_cards", [])[:6], start=1):
+        pdf.set_font("Helvetica", "B", 9.5)
+        pdf.multi_cell(0, 5, _pdf_safe(f"{idx}. [{nc.get('tone', 'Neutral')}] {nc.get('headline', '')} ({nc.get('domain', '')})"))
+        pdf.set_font("Helvetica", "", 9)
+        pdf.multi_cell(0, 4.8, _pdf_safe(nc.get("summary", "")))
+        pdf.ln(1.5)
+
+    section_header("06 COMPETITOR LANDSCAPE", "Direct Competitors & Category Pressure")
+    pdf.set_font("Helvetica", "", 9.5)
+    for dc in entity.get("direct_competitors", []):
+        pdf.multi_cell(0, 5, _pdf_safe(f"- {dc.get('domain')} ({dc.get('type')}): {dc.get('summary')}"))
+    cp = entity.get("category_pressure", {})
+    if cp:
+        pdf.ln(1.5)
+        pdf.set_font("Helvetica", "B", 9.5)
+        pdf.multi_cell(0, 5, _pdf_safe(f"Category Pressure ({cp.get('label', '')}): {cp.get('summary', '')}"))
+
+    section_header("07 TOP PAIN POINTS", "Core Buyer Objections")
+    for idx, pp in enumerate(ai.get("top_pain_points", [])[:5], start=1):
+        pdf.set_font("Helvetica", "B", 9.5)
+        pdf.multi_cell(0, 5, _pdf_safe(f"{idx}. {pp.get('title', '')} ({pp.get('channels', '')})"))
+        pdf.set_font("Helvetica", "", 9)
+        pdf.multi_cell(0, 4.8, _pdf_safe(pp.get("detail", "")))
+        pdf.ln(1)
+
+    section_header("08 FULL THREAD ANALYSIS", "High-Priority Threads & Suggested Replies")
+    for pt in triage.get("priority_threads", []):
+        pdf.set_font("Helvetica", "B", 9.5)
+        pdf.multi_cell(0, 5, _pdf_safe(f"[{pt.get('priority', '')}] {pt.get('source', '')}: {pt.get('title', '')}"))
+        pdf.set_font("Helvetica", "", 8.5)
+        if pt.get("url"):
+            pdf.set_text_color(2, 132, 199)
+            pdf.multi_cell(0, 4.5, _pdf_safe(pt["url"]))
+            pdf.set_text_color(51, 65, 85)
+        if pt.get("recommendation"):
+            pdf.multi_cell(0, 4.8, _pdf_safe(f"Strategy: {pt['recommendation']}"))
+        if pt.get("draft_reply"):
+            pdf.set_font("Helvetica", "I", 8.8)
+            pdf.multi_cell(0, 4.8, _pdf_safe(f"Draft Reply: {pt['draft_reply']}"))
+        pdf.ln(2)
+
+    section_header("10 RESPONSE PLAYBOOK", "Tactical Community & PR Actions")
+    pdf.set_font("Helvetica", "", 9.5)
+    for idx, rp in enumerate(ai.get("response_playbook", []), start=1):
+        pdf.multi_cell(0, 5, _pdf_safe(f"{idx}. {rp.get('channel')}: {rp.get('action')}"))
+
+    section_header("11 CONTENT STRATEGY", "AEO Content & Entity Pillars")
+    for cs in ai.get("content_strategy", []):
+        pdf.set_font("Helvetica", "B", 9.5)
+        pdf.multi_cell(0, 5, _pdf_safe(cs.get("pillar", "")))
+        pdf.set_font("Helvetica", "", 9)
+        pdf.multi_cell(0, 4.8, _pdf_safe(cs.get("description", "")))
+        pdf.ln(1.5)
+
+    return bytes(pdf.output())
 
 
 def render_rich_thread_card(item: dict, platform: str):
@@ -1147,7 +1505,7 @@ if run_btn:
         if crawl_data.get("crawl_blocked"):
             st.write(f"ℹ️ Site WAF blocked direct scrape ({crawl_data.get('crawl_note')}); using AI domain entity resolution.")
 
-        st.write("2/3 Harvesting live Reddit, Quora, News, Web & Social threads + Domain Authority...")
+        st.write("2/3 Harvesting parallel Reddit, Quora, News, Web & Social threads + Domain Authority...")
         client = genai.Client(api_key=api_key)
         try:
             report = run_brand_intelligence_pipeline(
@@ -1169,6 +1527,7 @@ if run_btn:
 
     st.session_state["bi_report"] = report
     st.session_state["bi_crawl"] = crawl_data
+    st.session_state["bi_market"] = market
 
 # --- RENDER REPORT ---
 if "bi_report" not in st.session_state:
@@ -1177,6 +1536,7 @@ if "bi_report" not in st.session_state:
 
 report = st.session_state["bi_report"]
 crawl = st.session_state["bi_crawl"]
+active_market = st.session_state.get("bi_market", market)
 entity = report["entity"]
 ai = report["ai"]
 channels = report["channels"]
@@ -1212,7 +1572,7 @@ st.markdown(f'<h1 class="hero-brand">{entity["brand_name"]}</h1>', unsafe_allow_
 st.markdown('<h2 class="hero-sub">Brand Intelligence Report</h2>', unsafe_allow_html=True)
 st.markdown(
     f'<div class="hero-meta">Quora, Reddit and {max(0, active_platforms - 2)} more channels for {crawl["domain"]}<br>'
-    f'{datetime.date.today().strftime("%B %d, %Y")} &nbsp;|&nbsp; {market} Market</div>',
+    f'{datetime.date.today().strftime("%B %d, %Y")} &nbsp;|&nbsp; {active_market} Market</div>',
     unsafe_allow_html=True,
 )
 st.markdown(render_donut_svg(health_score, "Brand Health Score", 200), unsafe_allow_html=True)
@@ -1316,16 +1676,24 @@ table_html = (
 )
 st.markdown(table_html, unsafe_allow_html=True)
 
-with st.expander("🔎 Harvest Telemetry (Raw Search Hits vs. Kept After Filtering)"):
+with st.expander("🔎 Harvest Telemetry (Queries Run, Raw Hits vs. Kept After Filtering)"):
     tel = search_diag.get("telemetry", {})
     bmeta = report.get("brand_meta", {})
     st.caption(
-        f"Engine: **{search_diag.get('engine')}** | Resolved Brand: **{bmeta.get('brand_name')}** | "
-        f"Category Query: `{bmeta.get('category_discussion_query')}` | Keywords: `{bmeta.get('relevance_keywords')}`"
+        f"Engine: **{search_diag.get('engine')}** | Aliases: `{bmeta.get('brand_aliases')}` | "
+        f"Debate Queries: `{bmeta.get('forum_debate_queries')}`"
     )
     if tel:
         tel_df = pd.DataFrame(
-            [{"Platform": k, "Raw Hits": v["raw"], "Kept": v["kept"]} for k, v in tel.items()]
+            [
+                {
+                    "Platform": k,
+                    "Queries Run": v.get("queries_run", 0),
+                    "Raw Hits": v["raw"],
+                    "Kept": v["kept"],
+                }
+                for k, v in tel.items()
+            ]
         )
         st.dataframe(tel_df, use_container_width=True, hide_index=True)
 
@@ -1369,18 +1737,24 @@ with tq:
     st.markdown(f"#### On Quora ({quora_cnt} questions)")
     if not quora_items:
         st.caption("No Quora threads captured in this run.")
-    for item in quora_items[:6]:
+    for item in quora_items[:8]:
         render_rich_thread_card(item, "Quora")
 
 with tr:
     st.markdown(f"#### On Reddit ({reddit_cnt} threads)")
     if not reddit_items:
         st.caption("No Reddit threads captured in this run.")
-    for item in reddit_items[:6]:
+    for item in reddit_items[:8]:
         render_rich_thread_card(item, "Reddit")
 
 with st.expander(f"📂 Browse All {total_mentions} Harvested Threads & Mentions (Full Detailed Table)", expanded=False):
-    tab_names = ["Reddit", "Quora", "News", "Web", "Social (X / YT / FB / IG)"]
+    tab_names = [
+        f"Reddit ({reddit_cnt})",
+        f"Quora ({quora_cnt})",
+        f"News ({len(evidence.get('News', []))})",
+        f"Web ({len(evidence.get('Web', []))})",
+        "Social (X / YT / FB / IG)",
+    ]
     tabs = st.tabs(tab_names)
 
     def render_evidence_table(items_list: list[dict]):
@@ -1411,9 +1785,9 @@ with st.expander(f"📂 Browse All {total_mentions} Harvested Threads & Mentions
         )
 
     with tabs[0]:
-        render_evidence_table(evidence.get("Reddit", []))
+        render_evidence_table(reddit_items)
     with tabs[1]:
-        render_evidence_table(evidence.get("Quora", []))
+        render_evidence_table(quora_items)
     with tabs[2]:
         render_evidence_table(evidence.get("News", []))
     with tabs[3]:
@@ -1586,9 +1960,21 @@ for cs in ai.get("content_strategy", []):
         st.markdown(f"**{cs.get('pillar')}**")
         st.write(cs.get("description"))
 
-st.download_button(
-    "⬇️ Export Full Report (JSON)",
-    data=json.dumps(report, indent=2),
-    file_name=f"brand_intelligence_{crawl['domain']}.json",
-    mime="application/json",
-)
+dl1, dl2 = st.columns(2)
+with dl1:
+    pdf_bytes = build_report_pdf_bytes(report, crawl, active_market)
+    st.download_button(
+        "📄 Download Executive Report (PDF)",
+        data=pdf_bytes,
+        file_name=f"brand_intelligence_{crawl['domain']}.pdf",
+        mime="application/pdf",
+        use_container_width=True,
+    )
+with dl2:
+    st.download_button(
+        "⬇️ Export Raw Report Data (JSON)",
+        data=json.dumps(report, indent=2),
+        file_name=f"brand_intelligence_{crawl['domain']}.json",
+        mime="application/json",
+        use_container_width=True,
+    )
